@@ -72,10 +72,26 @@ pub unsafe extern "C" fn nanovlm_load_tokenizer(
 
     // Add the image token as a special token (like Python's extra_special_tokens)
     use tokenizers::AddedToken;
-    let added_token = AddedToken::from(img_token.clone(), true);
-    tokenizer.add_special_tokens(&[added_token]);
 
-    // Now get the ID of the newly-added token
+    // Add grid position tokens (same as Python VLMConfig.vlm_extra_tokens)
+    let mut special_tokens = vec![
+        AddedToken::from("<|global_image|>".to_string(), true),
+    ];
+
+    // Add all row/col tokens (8x8 grid max)
+    for row in 1..=8 {
+        for col in 1..=8 {
+            let token = format!("<row_{}_col_{}>", row, col);
+            special_tokens.push(AddedToken::from(token, true));
+        }
+    }
+
+    // Add the main image token
+    special_tokens.push(AddedToken::from(img_token.clone(), true));
+
+    tokenizer.add_special_tokens(&special_tokens);
+
+    // Now get the ID of the image token
     let image_token_id = match tokenizer.token_to_id(&img_token) {
         Some(id) => id,
         None => return ptr::null_mut(),
