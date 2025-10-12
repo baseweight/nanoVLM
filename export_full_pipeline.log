@@ -1,0 +1,42 @@
+Loading model from lusxvr/nanoVLM-230M-8k...
+
+Exporting embedding layers (before quantization)...
+   ✅ Token embedding exported (with dynamic sequence length)
+   ✅ LM head exported (with dynamic sequence length)
+Applying int8 weight-only quantization...
+✅ Model quantized (int8 weight-only)
+
+Exporting with torch.export...
+
+1. Vision encoding signature...
+   ✅ Vision encoding exported
+
+2. Modality projection signature...
+   ✅ Modality projection exported
+
+3. Language decoder prefill signature...
+   ✅ Prefill exported (with dynamic sequence length)
+
+4. Language decoder decode signature...
+   ✅ Decode exported (with dynamic KV cache length)
+
+Saving torch.export .pt2 files...
+   ✅ Saved .pt2 files
+
+Converting to ExecuTorch format...
+   ✅ XNNPack partitioner available
+   Converting to edge dialect...
+   ✅ Converted to edge dialect
+   Lowering to XNNPack backend...
+   ✅ Lowered to XNNPack backend
+   ✅ Converted to ExecuTorch format
+
+✅ ExecuTorch models saved to executorch_models_full:
+   - vision_encoder.pte
+   - modality_projector.pte
+   - language_decoder_prefill.pte
+   - language_decoder_decode.pte
+   - token_embedding.pte
+   - lm_head.pte
+   - config.json
+   - embeddings.pt (saved before quantization)

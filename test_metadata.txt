@@ -1,0 +1,8 @@
+image_path: assets/image.png
+prompt: What is in this image?
+vit_img_size: 512
+image_token: <|image|>
+image_token_length: 256
+image_token_id: 49152
+num_tokens: 262
+num_image_token_positions: 256

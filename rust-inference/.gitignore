@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+Cargo.lock
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local model files
+executorch_models/
+*.pte
+*.pt2
+
+# macOS
+.DS_Store

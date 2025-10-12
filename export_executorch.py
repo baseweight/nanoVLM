@@ -13,6 +13,7 @@ import argparse
 import os
 import torch
 from torch.export import Dim
+from torch.nn.attention import SDPBackend
 from models.vision_language_model import VisionLanguageModel
 
 
@@ -101,7 +102,7 @@ class ExecuTorchVLMWrapper(torch.nn.Module):
         )
 
 
-def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool = False):
+def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool = False, use_xnnpack: bool = False):
     """
     Export nanoVLM to ExecuTorch format.
 
@@ -117,12 +118,64 @@ def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool =
     cfg = vlm_model.cfg
     os.makedirs(output_dir, exist_ok=True)
 
-    # Save embeddings BEFORE quantization (for text generation)
-    embeddings_path = os.path.join(output_dir, "embeddings.pt")
-    torch.save({
-        'token_embedding': vlm_model.decoder.token_embedding.weight.clone(),
-        'lm_head': vlm_model.decoder.head.weight.clone()
-    }, embeddings_path)
+    # Export embeddings BEFORE quantization
+    print("\nExporting embedding layers (before quantization)...")
+
+    # Export token embedding lookup
+    class TokenEmbeddingModule(torch.nn.Module):
+        def __init__(self, embedding):
+            super().__init__()
+            self.embedding = embedding
+
+        def forward(self, input_ids):
+            return self.embedding(input_ids)
+
+    token_embedding_module = TokenEmbeddingModule(vlm_model.decoder.token_embedding)
+    token_embedding_module.eval()
+
+    # Example input for token embedding (batch_size, seq_len)
+    example_input_ids = torch.randint(0, cfg.lm_vocab_size, (1, 128), dtype=torch.long)
+
+    from torch.export import Dim
+    seq_len_dim = Dim("seq_len", min=1, max=cfg.lm_max_position_embeddings)
+
+    token_embedding_program = torch.export.export(
+        token_embedding_module,
+        (example_input_ids,),
+        dynamic_shapes={
+            "input_ids": {1: seq_len_dim}
+        },
+        strict=False
+    )
+    print("   ✅ Token embedding exported (with dynamic sequence length)")
+
+    # Export LM head (output projection)
+    class LMHeadModule(torch.nn.Module):
+        def __init__(self, lm_head):
+            super().__init__()
+            self.lm_head = lm_head
+
+        def forward(self, hidden_states):
+            return self.lm_head(hidden_states)
+
+    lm_head_module = LMHeadModule(vlm_model.decoder.head)
+    lm_head_module.eval()
+
+    # Example input for LM head (batch_size, seq_len, hidden_dim)
+    # LM head can handle any sequence length naturally via matmul
+    example_hidden = torch.randn(1, 128, cfg.lm_hidden_dim)
+
+    lm_head_seq_dim = Dim("lm_head_seq", min=1, max=cfg.lm_max_position_embeddings)
+
+    lm_head_program = torch.export.export(
+        lm_head_module,
+        (example_hidden,),
+        dynamic_shapes={
+            "hidden_states": {1: lm_head_seq_dim}
+        },
+        strict=False
+    )
+    print("   ✅ LM head exported (with dynamic sequence length)")
 
     # Apply manual quantization if requested
     if quantize:
@@ -164,11 +217,13 @@ def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool =
             return self.encoder(images)
 
     vision_module = VisionEncoderModule(wrapper.vision_encoder)
-    vision_program = torch.export.export(
-        vision_module,
-        (example_image,),
-        strict=False
-    )
+    # Force SDPA decomposition to basic math ops for ExecuTorch portable ops compatibility
+    with torch.nn.attention.sdpa_kernel([SDPBackend.MATH]), torch.no_grad():
+        vision_program = torch.export.export(
+            vision_module,
+            (example_image,),
+            strict=False
+        )
     print(f"   ✅ Vision encoding exported")
 
     # Modality projection example
@@ -222,12 +277,14 @@ def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool =
         "position_ids": {1: seq_dim}       # [batch, seq_len]
     }
 
-    prefill_program = torch.export.export(
-        prefill_module,
-        (example_embeddings, example_attention_mask, example_position_ids),
-        dynamic_shapes=prefill_dynamic_shapes,
-        strict=False
-    )
+    # Force SDPA decomposition for ExecuTorch compatibility
+    with torch.nn.attention.sdpa_kernel([SDPBackend.MATH]), torch.no_grad():
+        prefill_program = torch.export.export(
+            prefill_module,
+            (example_embeddings, example_attention_mask, example_position_ids),
+            dynamic_shapes=prefill_dynamic_shapes,
+            strict=False
+        )
     print(f"   ✅ Prefill exported (with dynamic sequence length)")
 
     # Decode example (with KV cache)
@@ -273,12 +330,14 @@ def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool =
         } for _ in range(cfg.lm_n_blocks)]
     }
 
-    decode_program = torch.export.export(
-        decode_module,
-        (decode_embeddings, decode_attention_mask, decode_position_ids, example_kv_cache),
-        dynamic_shapes=decode_dynamic_shapes,
-        strict=False
-    )
+    # Force SDPA decomposition for ExecuTorch compatibility
+    with torch.nn.attention.sdpa_kernel([SDPBackend.MATH]), torch.no_grad():
+        decode_program = torch.export.export(
+            decode_module,
+            (decode_embeddings, decode_attention_mask, decode_position_ids, example_kv_cache),
+            dynamic_shapes=decode_dynamic_shapes,
+            strict=False
+        )
     print(f"   ✅ Decode exported (with dynamic KV cache length)")
 
     # Save .pt2 files (torch.export format) for testing/inference
@@ -287,6 +346,8 @@ def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool =
     torch.export.save(projection_program, os.path.join(output_dir, "modality_projector.pt2"))
     torch.export.save(prefill_program, os.path.join(output_dir, "language_decoder_prefill.pt2"))
     torch.export.save(decode_program, os.path.join(output_dir, "language_decoder_decode.pt2"))
+    torch.export.save(token_embedding_program, os.path.join(output_dir, "token_embedding.pt2"))
+    torch.export.save(lm_head_program, os.path.join(output_dir, "lm_head.pt2"))
     print("   ✅ Saved .pt2 files")
 
     print("\nConverting to ExecuTorch format...")
@@ -295,20 +356,51 @@ def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool =
         from executorch.exir import to_edge
         from executorch.exir import ExecutorchBackendConfig, ExecutorchProgramManager
 
+        # Check if XNNPack delegation is requested and available
+        use_xnnpack_available = False
+        if use_xnnpack:
+            try:
+                from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
+                use_xnnpack_available = True
+                print("   ✅ XNNPack partitioner available (using delegation)")
+            except ImportError:
+                print("   ⚠️  XNNPack partitioner not available, proceeding without delegation")
+        else:
+            print("   ⚠️  XNNPack delegation disabled (using portable ops)")
+
         # Convert each program to edge dialect
         print("   Converting to edge dialect...")
         vision_edge = to_edge(vision_program)
         projection_edge = to_edge(projection_program)
         prefill_edge = to_edge(prefill_program)
         decode_edge = to_edge(decode_program)
+        token_embedding_edge = to_edge(token_embedding_program)
+        lm_head_edge = to_edge(lm_head_program)
 
         print("   ✅ Converted to edge dialect")
+
+        # Apply XNNPack delegation if requested and available
+        if use_xnnpack_available:
+            print("   Lowering to XNNPack backend...")
+            xnnpack_partitioner = XnnpackPartitioner()
+
+            # Delegate each edge program to XNNPack
+            vision_edge = vision_edge.to_backend(xnnpack_partitioner)
+            projection_edge = projection_edge.to_backend(xnnpack_partitioner)
+            prefill_edge = prefill_edge.to_backend(xnnpack_partitioner)
+            decode_edge = decode_edge.to_backend(xnnpack_partitioner)
+            token_embedding_edge = token_embedding_edge.to_backend(xnnpack_partitioner)
+            lm_head_edge = lm_head_edge.to_backend(xnnpack_partitioner)
+
+            print("   ✅ Lowered to XNNPack backend")
 
         # Convert to ExecuTorch
         vision_et = vision_edge.to_executorch()
         projection_et = projection_edge.to_executorch()
         prefill_et = prefill_edge.to_executorch()
         decode_et = decode_edge.to_executorch()
+        token_embedding_et = token_embedding_edge.to_executorch()
+        lm_head_et = lm_head_edge.to_executorch()
 
         print("   ✅ Converted to ExecuTorch format")
 
@@ -317,6 +409,8 @@ def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool =
         projection_path = os.path.join(output_dir, "modality_projector.pte")
         prefill_path = os.path.join(output_dir, "language_decoder_prefill.pte")
         decode_path = os.path.join(output_dir, "language_decoder_decode.pte")
+        token_embedding_path = os.path.join(output_dir, "token_embedding.pte")
+        lm_head_path = os.path.join(output_dir, "lm_head.pte")
 
         with open(vision_path, "wb") as f:
             f.write(vision_et.buffer)
@@ -326,12 +420,18 @@ def export_to_executorch(checkpoint_path: str, output_dir: str, quantize: bool =
             f.write(prefill_et.buffer)
         with open(decode_path, "wb") as f:
             f.write(decode_et.buffer)
+        with open(token_embedding_path, "wb") as f:
+            f.write(token_embedding_et.buffer)
+        with open(lm_head_path, "wb") as f:
+            f.write(lm_head_et.buffer)
 
         print(f"\n✅ ExecuTorch models saved to {output_dir}:")
         print(f"   - vision_encoder.pte")
         print(f"   - modality_projector.pte")
         print(f"   - language_decoder_prefill.pte")
         print(f"   - language_decoder_decode.pte")
+        print(f"   - token_embedding.pte")
+        print(f"   - lm_head.pte")
 
     except ImportError as e:
         print(f"\n⚠️  ExecuTorch not installed: {e}")
@@ -389,10 +489,15 @@ def main():
         action='store_true',
         help='Apply int8 quantization to reduce model size'
     )
+    parser.add_argument(
+        '--use-xnnpack',
+        action='store_true',
+        help='Delegate to XNNPack backend (requires XNNPack runtime in C++)'
+    )
 
     args = parser.parse_args()
 
-    export_to_executorch(args.checkpoint, args.output_dir, quantize=args.quantize)
+    export_to_executorch(args.checkpoint, args.output_dir, quantize=args.quantize, use_xnnpack=args.use_xnnpack)
 
 
 if __name__ == '__main__':

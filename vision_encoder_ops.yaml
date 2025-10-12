@@ -1,0 +1,163 @@
+build_features: []
+custom_classes: []
+et_kernel_metadata:
+  aten::_softmax.out:
+  - v1/6;0,1,2,3|6;0,1,2,3|6;0,1,2,3
+  aten::add.out:
+  - v1/6;0,1,2|6;0,1,2|6;0,1,2|6;0,1,2
+  - v1/6;0,1,2|6;0|6;0,1,2|6;0,1,2
+  aten::any.out:
+  - v1/11;0,1,2,3|11;0,1,2,3|11;0,1,2,3
+  aten::bmm.out:
+  - v1/6;0,1,2|6;0,1,2|6;0,1,2|6;0,1,2
+  aten::clone.out:
+  - v1/6;0,1,2,3|6;0,1,2,3|6;0,1,2,3
+  - v1/6;0,1,2|6;0,1,2|6;0,1,2
+  aten::convolution.out:
+  - v1/6;0,1,2,3|6;0,1,2,3|6;0|6;0,1,2,3|6;0,1,2,3
+  aten::eq.Scalar_out:
+  - v1/6;0,1,2,3|11;0,1,2,3|11;0,1,2,3
+  aten::expand_copy.out:
+  - v1/6;0,1,2,3|6;0,1,2,3|6;0,1,2,3
+  aten::full_like.out:
+  - v1/6;0,1,2,3|6;0,1,2,3|6;0,1,2,3
+  aten::gelu.out:
+  - v1/6;0,1,2|6;0,1,2|6;0,1,2
+  aten::logical_not.out:
+  - v1/11;0,1,2,3|11;0,1,2,3|11;0,1,2,3
+  aten::mm.out:
+  - v1/6;0,1|6;0,1|6;0,1|6;0,1
+  aten::mul.Scalar_out:
+  - v1/6;0,1,2,3|6;0,1,2,3|6;0,1,2,3
+  aten::mul.out:
+  - v1/6;0,1|6;0|6;0,1|6;0,1
+  aten::native_layer_norm.out:
+  - v1/6;0,1,2|6;0|6;0|6;0,1,2|6;0,1,2|6;0,1,2|6;0,1,2
+  aten::permute_copy.out:
+  - v1/1;0,1|1;0,1|1;0,1
+  - v1/6;0,1,2,3|6;0,1,2,3|6;0,1,2,3
+  - v1/6;0,1,2|6;0,1,2|6;0,1,2
+  aten::split_with_sizes_copy.out:
+  - v1/6;0,1,2|6;0,1,2|6;0,1,2
+  aten::where.self_out:
+  - v1/11;0,1,2,3|6;0,1,2,3|6;0,1,2,3|6;0,1,2,3|6;0,1,2,3
+  dim_order_ops::_to_dim_order_copy.out:
+  - v1/1;0,1|6;0,1|6;0,1
+include_all_non_op_selectives: false
+include_all_operators: false
+kernel_metadata: {}
+operators:
+  aten::_softmax.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::add.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::any.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::bmm.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::clone.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::convolution.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::eq.Scalar_out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::expand_copy.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::full_like.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::gelu.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::logical_not.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::mm.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::mul.Scalar_out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::mul.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::native_layer_norm.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::permute_copy.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::split_with_sizes_copy.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::where.self_out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  dim_order_ops::_to_dim_order_copy.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/vision_encoder.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true

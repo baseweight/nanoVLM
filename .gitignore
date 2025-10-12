@@ -30,3 +30,13 @@ eval_results*/
 /shards/*
 *.png
 plots*/
+# ExecuTorch exported models
+executorch_models*/
+onnx_export/onnx_models/
+
+# Build artifacts
+cpp-inference/build/
+rust-preprocessor/target/
+
+# Test binaries
+test_rust_splitting

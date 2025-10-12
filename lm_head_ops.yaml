@@ -1,0 +1,47 @@
+build_features: []
+custom_classes: []
+et_kernel_metadata:
+  aten::mm.out:
+  - v1/6;0,1|6;0,1|6;0,1|6;0,1
+  aten::permute_copy.out:
+  - v1/6;0,1|6;0,1|6;0,1
+  aten::sym_size.int:
+  - v1/6;0,1,2
+  aten::view_copy.out:
+  - v1/6;0,1|6;0,1,2|6;0,1,2
+  executorch_prim::et_view.default:
+  - v1/6;0,1,2|6;0,1
+include_all_non_op_selectives: false
+include_all_operators: false
+kernel_metadata: {}
+operators:
+  aten::mm.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/lm_head.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::permute_copy.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/lm_head.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::sym_size.int:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/lm_head.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  aten::view_copy.out:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/lm_head.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
+  executorch_prim::et_view.default:
+    debug_info:
+    - /home/bowserj/vlm/nanoVLM/executorch_models_quantized/executorch/lm_head.pte
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true

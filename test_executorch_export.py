@@ -27,12 +27,27 @@ def load_exported_models(model_dir):
     with open(os.path.join(model_dir, "config.json"), 'r') as f:
         config = json.load(f)
 
-    # Load embeddings
-    embeddings_path = os.path.join(model_dir, "embeddings.pt")
-    if os.path.exists(embeddings_path):
-        embeddings = torch.load(embeddings_path, map_location='cpu')
+    # Load embedding modules (NEW: using Executorch exported models)
+    token_embedding_path = os.path.join(model_dir, "token_embedding.pt2")
+    lm_head_path = os.path.join(model_dir, "lm_head.pt2")
+
+    if os.path.exists(token_embedding_path) and os.path.exists(lm_head_path):
+        print("Loading Executorch embedding modules...")
+        token_embedding_prog = torch.export.load(token_embedding_path)
+        lm_head_prog = torch.export.load(lm_head_path)
+
+        token_embedding_module = token_embedding_prog.module()
+        lm_head_module = lm_head_prog.module()
+        embeddings = {'module': token_embedding_module, 'lm_head_module': lm_head_module}
+        print("✅ Loaded Executorch embedding modules")
     else:
-        embeddings = None
+        # Fallback to old .pt format
+        embeddings_path = os.path.join(model_dir, "embeddings.pt")
+        if os.path.exists(embeddings_path):
+            print("Loading legacy embeddings.pt...")
+            embeddings = torch.load(embeddings_path, map_location='cpu')
+        else:
+            embeddings = None
 
     print("✅ Models loaded successfully")
     return vision_module, projection_module, prefill_module, decode_module, config, embeddings
@@ -111,11 +126,22 @@ def generate_description(
 
     # 5. Get token embeddings and replace image token
     if embeddings is None:
-        print("⚠️  No embeddings.pt found, cannot continue")
+        print("⚠️  No embeddings found, cannot continue")
         return None
 
-    token_embedding_weight = embeddings['token_embedding']
-    lm_head_weight = embeddings['lm_head']
+    # Check if we have modules or weights
+    if 'module' in embeddings:
+        # New Executorch module format
+        token_embedding_module = embeddings['module']
+        lm_head_module = embeddings['lm_head_module']
+        use_modules = True
+        print("Using Executorch embedding modules")
+    else:
+        # Legacy weight format
+        token_embedding_weight = embeddings['token_embedding']
+        lm_head_weight = embeddings['lm_head']
+        use_modules = False
+        print("Using legacy embedding weights")
 
     # Find image token IDs
     image_token = config['vlm_extra_tokens']['image_token']
@@ -124,7 +150,11 @@ def generate_description(
     global_image_token_id = tokenizer.convert_tokens_to_ids(global_image_token)
 
     # Create embeddings
-    text_embeddings = torch.nn.functional.embedding(input_ids, token_embedding_weight)
+    if use_modules:
+        with torch.no_grad():
+            text_embeddings = token_embedding_module(input_ids)
+    else:
+        text_embeddings = torch.nn.functional.embedding(input_ids, token_embedding_weight)
 
     # Flatten all_image_embeddings to [batch, total_image_tokens, hidden_dim]
     # Shape: [num_images, 64, hidden_dim] -> [1, num_images * 64, hidden_dim]
@@ -176,7 +206,11 @@ def generate_description(
 
     # Get logits for last token
     last_hidden = hidden_states[:, -1:, :]
-    logits = torch.matmul(last_hidden, lm_head_weight.T)
+    if use_modules:
+        with torch.no_grad():
+            logits = lm_head_module(last_hidden)
+    else:
+        logits = torch.matmul(last_hidden, lm_head_weight.T)
     next_token_id = torch.argmax(logits, dim=-1)
 
     generated_ids = [next_token_id.item()]
@@ -191,10 +225,14 @@ def generate_description(
     for step in range(max_new_tokens - 1):
         # Get embedding for next token
         # next_token_id is [1, 1], so embedding will be [1, 1, hidden_dim]
-        next_embedding = torch.nn.functional.embedding(
-            next_token_id,
-            token_embedding_weight
-        )
+        if use_modules:
+            with torch.no_grad():
+                next_embedding = token_embedding_module(next_token_id)
+        else:
+            next_embedding = torch.nn.functional.embedding(
+                next_token_id,
+                token_embedding_weight
+            )
 
         # Update attention mask and position IDs
         current_pos = seq_len + step
@@ -220,7 +258,11 @@ def generate_description(
 
         # Get next token
         last_hidden = hidden_states[:, -1:, :]
-        logits = torch.matmul(last_hidden, lm_head_weight.T)
+        if use_modules:
+            with torch.no_grad():
+                logits = lm_head_module(last_hidden)
+        else:
+            logits = torch.matmul(last_hidden, lm_head_weight.T)
         next_token_id = torch.argmax(logits, dim=-1)
 
         token_id = next_token_id.item()

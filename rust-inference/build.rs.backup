@@ -1,0 +1,24 @@
+fn main() {
+    println!("cargo::rerun-if-env-changed=EXECUTORCH_RS_EXECUTORCH_LIB_DIR");
+
+    let libs_dir = std::env::var("EXECUTORCH_RS_EXECUTORCH_LIB_DIR")
+        .expect("EXECUTORCH_RS_EXECUTORCH_LIB_DIR is not set");
+
+    println!("cargo::warning=Linking XNNPack backend from: {}", libs_dir);
+
+    // Link XNNPack backend and dependencies
+    println!("cargo::rustc-link-search=native={}/backends/xnnpack/", libs_dir);
+    println!("cargo::rustc-link-search=native={}/backends/xnnpack/third-party/XNNPACK/", libs_dir);
+    println!("cargo::rustc-link-search=native={}/backends/xnnpack/third-party/cpuinfo/", libs_dir);
+    println!("cargo::rustc-link-search=native={}/backends/xnnpack/third-party/pthreadpool/", libs_dir);
+
+    println!("cargo::rustc-link-lib=static:+whole-archive=xnnpack_backend");
+    println!("cargo::rustc-link-lib=static:+whole-archive=XNNPACK");
+    println!("cargo::rustc-link-lib=static:+whole-archive=xnnpack-microkernels-prod");
+    println!("cargo::rustc-link-lib=static:+whole-archive=cpuinfo");
+    println!("cargo::rustc-link-lib=static:+whole-archive=pthreadpool");
+
+    // Link threadpool extension (required by xnnpack_backend)
+    println!("cargo::rustc-link-search=native={}/extension/threadpool/", libs_dir);
+    println!("cargo::rustc-link-lib=static:+whole-archive=extension_threadpool");
+}
