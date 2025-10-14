@@ -8,6 +8,7 @@ import argparse
 import torch
 import json
 import os
+import numpy as np
 from PIL import Image
 
 
@@ -135,10 +136,19 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
     processed_images, splitted_ratio = image_processor(image)
     print(f"   Number of images: {len(processed_images)} (grid: {splitted_ratio})")
 
+    # Save preprocessed images for C++ testing
+    for i, img_tensor in enumerate(processed_images):
+        np.save(f"python_preprocessed_image_{i}.npy", img_tensor.cpu().numpy())
+    print(f"   DEBUG - Saved {len(processed_images)} preprocessed images to python_preprocessed_image_*.npy")
+
     # 2. Encode all images
     print("\n2. Running vision encoder on all images...")
+    print(f"   DEBUG - processed_images type: {type(processed_images)}, length: {len(processed_images)}")
     all_image_embeddings = []
     for i, img_tensor in enumerate(processed_images):
+        if i == 0:
+            print(f"   DEBUG - First image tensor shape: {img_tensor.shape}")
+            print(f"   DEBUG - First image pixel values [0:10]: {img_tensor[0, 0, 0:10].tolist()}")
         img_batch = img_tensor.unsqueeze(0)  # Add batch dimension
         vision_output = models['vision'].forward([img_batch])
 
@@ -157,6 +167,10 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
 
         all_image_embeddings.append(image_emb)
         print(f"   Image {i}: vision {vision_features.shape} -> projection {image_emb.shape}")
+
+        # Debug: Print first image's projection output
+        if i == 0:
+            print(f"   DEBUG - First image projection output (first 10 values): {image_emb[0, 0, :10].tolist()}")
 
     # Concatenate all image embeddings
     all_image_embeddings = torch.cat(all_image_embeddings, dim=0)
@@ -211,11 +225,22 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
     # Build combined embeddings
     combined_embeddings = []
     image_emb_idx = 0
+    replaced_positions = []
+    replaced_token_ids = []
+
+    print(f"   DEBUG - Token replacement details:")
+    print(f"   DEBUG - image_token_id: {image_token_id}, global_image_token_id: {global_image_token_id}")
+    print(f"   DEBUG - Total input tokens: {input_ids.shape[1]}")
+    print(f"   DEBUG - Token at position 3: {input_ids[0, 3].item() if input_ids.shape[1] > 3 else 'N/A'}")
+    print(f"   DEBUG - Token at position 4: {input_ids[0, 4].item() if input_ids.shape[1] > 4 else 'N/A'}")
+
     for i in range(input_ids.shape[1]):
         token_id = input_ids[0, i].item()
         if token_id in [image_token_id, global_image_token_id]:
             if image_emb_idx < image_embeddings_flat.shape[1]:
                 combined_embeddings.append(image_embeddings_flat[0, image_emb_idx:image_emb_idx+1])
+                replaced_positions.append(i)
+                replaced_token_ids.append(token_id)
                 image_emb_idx += 1
             else:
                 combined_embeddings.append(text_embeddings[0, i:i+1])
@@ -226,10 +251,39 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
     seq_len = combined_embeddings.shape[1]
     print(f"   Combined embeddings: {combined_embeddings.shape}")
 
+    # Print replacement summary
+    print(f"   DEBUG - Total positions replaced: {len(replaced_positions)}")
+    print(f"   DEBUG - Replaced positions (first 20): {replaced_positions[:20]}")
+    print(f"   DEBUG - Replaced token IDs (first 20): {replaced_token_ids[:20]}")
+    image_token_count = sum(1 for tid in replaced_token_ids if tid == image_token_id)
+    global_image_token_count = sum(1 for tid in replaced_token_ids if tid == global_image_token_id)
+    print(f"   DEBUG - <|image|> tokens replaced: {image_token_count}")
+    print(f"   DEBUG - <|global_image|> tokens replaced: {global_image_token_count}")
+
+    # Debug: Save and print combined embeddings stats
+    print(f"   DEBUG - Combined embeddings first 10 values: {combined_embeddings[0, 0, :10].tolist()}")
+    print(f"   DEBUG - Combined embeddings last 10 values: {combined_embeddings[0, -1, :10].tolist()}")
+    print(f"   DEBUG - Combined embeddings mean: {combined_embeddings.mean().item():.6f}, std: {combined_embeddings.std().item():.6f}")
+
+    # Save first and last token embeddings for detailed comparison
+    np.save("python_prefill_first_emb.npy", combined_embeddings[0, 0, :].cpu().numpy())
+    np.save("python_prefill_last_emb.npy", combined_embeddings[0, -1, :].cpu().numpy())
+
+    # Save complete combined embeddings for C++ testing
+    np.save("python_prefill_combined_embeddings.npy", combined_embeddings.cpu().numpy())
+    print(f"   DEBUG - Saved first and last token embeddings")
+    print(f"   DEBUG - Saved complete combined embeddings to python_prefill_combined_embeddings.npy")
+
     # 6. Prefill phase
     print("\n6. Running prefill...")
     attention_mask = torch.ones(1, seq_len, dtype=torch.long)
     position_ids = torch.arange(0, seq_len, dtype=torch.long).unsqueeze(0)
+
+    # Debug: Print attention mask and position IDs
+    print(f"   DEBUG - Attention mask shape: {attention_mask.shape}, sum: {attention_mask.sum().item()}")
+    print(f"   DEBUG - Position IDs shape: {position_ids.shape}")
+    print(f"   DEBUG - Position IDs first 10: {position_ids[0, :10].tolist()}")
+    print(f"   DEBUG - Position IDs last 10: {position_ids[0, -10:].tolist()}")
 
     prefill_output = models['prefill'].forward([
         combined_embeddings,
@@ -277,6 +331,11 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
     # Get first token
     last_hidden = hidden_states[:, -1:, :]
 
+    # Save prefill hidden state for debugging
+    np.save("python_prefill_last_hidden.npy", last_hidden.cpu().numpy())
+    print(f"   DEBUG - Saved last hidden state: shape {last_hidden.shape}")
+    print(f"   DEBUG - Last hidden state first 10 values: {last_hidden[0, 0, :10].tolist()}")
+
     # Use appropriate LM head
     if models['lm_head'] is not None:
         lm_head_output = models['lm_head'].forward([last_hidden])
@@ -290,11 +349,22 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
         print("   ❌ No LM head model or weights available")
         return None
 
+    # Save logits for debugging
+    np.save("python_first_token_logits.npy", logits.cpu().numpy())
+    print(f"   DEBUG - Saved first token logits: shape {logits.shape}")
+    print(f"   DEBUG - Logits first 10 values: {logits[0, 0, :10].tolist()}")
+    print(f"   DEBUG - Logits max value: {logits.max().item()}, min value: {logits.min().item()}")
+
     next_token_id = torch.argmax(logits, dim=-1)
     generated_ids = [next_token_id.item()]
 
+    print(f"   DEBUG - First token ID from argmax: {next_token_id.item()}")
+
     print(f"\n7. Decoding (max {max_new_tokens} tokens)...")
     print(f"Generated tokens: ", end='', flush=True)
+
+    # Save decode loop input tokens (for debugging C++ version)
+    decode_input_tokens = [next_token_id.item()]  # Start with first token
 
     # 7. Decode phase
     for step in range(max_new_tokens - 1):
@@ -376,6 +446,7 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
         next_token_id = torch.argmax(logits, dim=-1)
         token_id = next_token_id.item()
         generated_ids.append(token_id)
+        decode_input_tokens.append(token_id)  # Save for debugging
 
         # Print token
         token_str = tokenizer.decode([token_id])
@@ -389,6 +460,15 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
 
     # Decode all generated tokens
     generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+    # Save decode input tokens for C++ debugging
+    # Note: decode_input_tokens contains the token fed to each decode iteration
+    # First token is from prefill output, subsequent tokens are from previous decode outputs
+    decode_tokens_path = "python_decode_input_tokens.npy"
+    np.save(decode_tokens_path, np.array(decode_input_tokens, dtype=np.int64))
+    print(f"\n  ✓ Saved decode input tokens to {decode_tokens_path}")
+    print(f"    Total decode iterations: {len(decode_input_tokens)}")
+    print(f"    Token IDs: {decode_input_tokens[:10]}..." if len(decode_input_tokens) > 10 else f"    Token IDs: {decode_input_tokens}")
 
     print(f"\n{'='*70}")
     print("Generated text:")

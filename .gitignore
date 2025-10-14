@@ -40,3 +40,13 @@ rust-preprocessor/target/
 
 # Test binaries
 test_rust_splitting
+
+# Debug/test artifacts
+*.npy
+*.log
+python_test_output.log
+cpp_test_output.log
+python_preprocessed_*.npy
+cpp_combined_embeddings.npy
+python_prefill_combined_embeddings.npy
+python_decode_input_tokens.npy

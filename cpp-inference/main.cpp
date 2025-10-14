@@ -10,12 +10,143 @@
 #include <executorch/extension/module/module.h>
 #include <executorch/extension/tensor/tensor.h>
 
-#include "nanovlm_preprocessor.h"
+#include "nanovlm_preprocessor.h"  // For tokenizer only
+#include "image_preprocessor.h"    // For C++ image preprocessing
 #include "config_loader.h"
 
 using namespace torch::executor;
 using executorch::extension::from_blob;
 using executorch::runtime::EValue;
+
+// Load float32 .npy file
+std::vector<float> load_float32_npy(const std::string& filename, std::vector<size_t>& shape) {
+    std::ifstream file(filename, std::ios::binary);
+    if (!file) {
+        throw std::runtime_error("Failed to open " + filename);
+    }
+
+    // Read NPY header
+    char magic[6];
+    file.read(magic, 6);
+    if (std::string(magic, 6) != "\x93NUMPY") {
+        throw std::runtime_error("Invalid NPY file");
+    }
+
+    uint8_t major, minor;
+    file.read((char*)&major, 1);
+    file.read((char*)&minor, 1);
+
+    uint16_t header_len;
+    file.read((char*)&header_len, 2);
+
+    std::vector<char> header(header_len);
+    file.read(header.data(), header_len);
+    std::string header_str(header.begin(), header.end());
+
+    // Parse shape
+    size_t shape_start = header_str.find("(");
+    size_t shape_end = header_str.find(")", shape_start);
+    if (shape_start == std::string::npos || shape_end == std::string::npos) {
+        throw std::runtime_error("Failed to parse NPY shape");
+    }
+
+    std::string shape_str = header_str.substr(shape_start + 1, shape_end - shape_start - 1);
+
+    size_t pos = 0;
+    while ((pos = shape_str.find(",")) != std::string::npos) {
+        std::string num = shape_str.substr(0, pos);
+        while (!num.empty() && num[0] == ' ') num.erase(0, 1);
+        if (!num.empty()) {
+            shape.push_back(std::stoul(num));
+        }
+        shape_str.erase(0, pos + 1);
+    }
+    while (!shape_str.empty() && shape_str[0] == ' ') shape_str.erase(0, 1);
+    if (!shape_str.empty() && shape_str != ",") {
+        shape.push_back(std::stoul(shape_str));
+    }
+
+    // Calculate total size
+    size_t total_size = 1;
+    for (size_t dim : shape) {
+        total_size *= dim;
+    }
+
+    // Read data
+    std::vector<float> data(total_size);
+    file.read((char*)data.data(), total_size * sizeof(float));
+
+    return data;
+}
+
+// Load int64 .npy file (for token IDs)
+std::vector<int64_t> load_int64_npy(const std::string& filename) {
+    std::ifstream file(filename, std::ios::binary);
+    if (!file) {
+        throw std::runtime_error("Failed to open " + filename);
+    }
+
+    // Read NPY header
+    char magic[6];
+    file.read(magic, 6);
+    if (std::string(magic, 6) != "\x93NUMPY") {
+        throw std::runtime_error("Invalid NPY file");
+    }
+
+    uint8_t major, minor;
+    file.read((char*)&major, 1);
+    file.read((char*)&minor, 1);
+
+    uint16_t header_len;
+    file.read((char*)&header_len, 2);
+
+    std::vector<char> header(header_len);
+    file.read(header.data(), header_len);
+    std::string header_str(header.begin(), header.end());
+
+    std::cout << "  NPY header: " << header_str << std::endl;
+
+    // Parse shape to get total size
+    std::vector<size_t> shape;
+    size_t shape_start = header_str.find("(");
+    size_t shape_end = header_str.find(")", shape_start);
+    if (shape_start == std::string::npos || shape_end == std::string::npos) {
+        throw std::runtime_error("Failed to parse NPY shape");
+    }
+
+    std::string shape_str = header_str.substr(shape_start + 1, shape_end - shape_start - 1);
+
+    // Simple parsing for "(N,)" or "(N)" format
+    size_t pos = 0;
+    while ((pos = shape_str.find(",")) != std::string::npos) {
+        std::string num = shape_str.substr(0, pos);
+        // Trim spaces
+        while (!num.empty() && num[0] == ' ') num.erase(0, 1);
+        if (!num.empty()) {
+            shape.push_back(std::stoul(num));
+        }
+        shape_str.erase(0, pos + 1);
+    }
+    // Handle last element
+    while (!shape_str.empty() && shape_str[0] == ' ') shape_str.erase(0, 1);
+    if (!shape_str.empty() && shape_str != ",") {
+        shape.push_back(std::stoul(shape_str));
+    }
+
+    // Calculate total size
+    size_t total_size = 1;
+    for (size_t dim : shape) {
+        total_size *= dim;
+    }
+
+    // Read data (assume int64)
+    std::vector<int64_t> data(total_size);
+    file.read((char*)data.data(), total_size * sizeof(int64_t));
+
+    std::cout << "  Loaded int64 NPY with " << total_size << " elements" << std::endl;
+
+    return data;
+}
 
 class NanoVLMInference {
 private:
@@ -147,43 +278,120 @@ public:
 
     std::string run_inference(const std::string& image_path,
                             const std::string& prompt,
-                            size_t max_new_tokens) {
+                            size_t max_new_tokens,
+                            const std::vector<int64_t>* forced_tokens = nullptr,
+                            const std::string& preprocessed_images_prefix = "") {
         std::cout << "\n" << std::string(70, '=') << std::endl;
         std::cout << "Running inference" << std::endl;
         std::cout << std::string(70, '=') << std::endl;
         std::cout << "Prompt: " << prompt << std::endl;
 
-        // 1. Preprocess image with splitting
-        std::cout << "\n[1/11] Preprocessing image with splitting: " << image_path << std::endl;
-        MultiImageData multi_image_data = nanovlm_preprocess_image_with_splitting(
-            image_path.c_str(),
-            config_.max_img_size,
-            config_.splitted_image_size,
-            config_.resize_to_max_side_len ? 1 : 0
-        );
-        if (!multi_image_data.images) {
-            throw std::runtime_error("Failed to preprocess image");
+        if (forced_tokens != nullptr) {
+            std::cout << "*** DEBUG MODE: Using forced tokens from Python! ***" << std::endl;
+            std::cout << "*** Will use " << forced_tokens->size() << " pre-defined tokens ***" << std::endl;
         }
-        std::cout << "  Number of images: " << multi_image_data.num_images << std::endl;
-        std::cout << "  Grid: " << multi_image_data.grid_h << " x " << multi_image_data.grid_w << std::endl;
+
+        if (!preprocessed_images_prefix.empty()) {
+            std::cout << "*** DEBUG MODE: Using preprocessed images from Python! ***" << std::endl;
+        }
+
+        // 1. Preprocess image with splitting (using C++ bicubic preprocessing OR load from Python)
+        nanovlm::MultiImageResult multi_image_data;
+
+        if (!preprocessed_images_prefix.empty()) {
+            std::cout << "\n[1/11] Loading preprocessed images from Python .npy files..." << std::endl;
+
+            // Load images from .npy files
+            size_t img_idx = 0;
+            while (true) {
+                std::string npy_path = preprocessed_images_prefix + std::to_string(img_idx) + ".npy";
+                std::ifstream test_file(npy_path);
+                if (!test_file.good()) {
+                    break; // No more files
+                }
+
+                std::vector<size_t> shape;
+                std::vector<float> img_data = load_float32_npy(npy_path, shape);
+
+                if (img_idx == 0) {
+                    std::cout << "  First image shape: [" << shape[0] << ", " << shape[1] << ", " << shape[2] << "]" << std::endl;
+                    std::cout << "  First image pixel values [0:10]: ";
+                    for (int i = 0; i < 10; i++) {
+                        std::cout << img_data[i] << " ";
+                    }
+                    std::cout << std::endl;
+                }
+
+                // Convert to PreprocessedImage structure
+                nanovlm::PreprocessedImage img;
+                img.channels = shape[0];
+                img.height = shape[1];
+                img.width = shape[2];
+                img.data = img_data;
+
+                multi_image_data.images.push_back(img);
+                img_idx++;
+            }
+
+            if (multi_image_data.images.empty()) {
+                throw std::runtime_error("Failed to load any preprocessed images");
+            }
+
+            // Infer grid size from number of images (assuming global + grid)
+            size_t num_images = multi_image_data.images.size();
+            if (num_images > 1) {
+                // Has global image + patches
+                size_t num_patches = num_images - 1;
+                multi_image_data.grid_h = static_cast<size_t>(std::sqrt(num_patches));
+                multi_image_data.grid_w = multi_image_data.grid_h;
+            } else {
+                // Single image
+                multi_image_data.grid_h = 1;
+                multi_image_data.grid_w = 1;
+            }
+
+            std::cout << "  Loaded " << multi_image_data.images.size() << " preprocessed images" << std::endl;
+            std::cout << "  Grid: " << multi_image_data.grid_h << " x " << multi_image_data.grid_w << std::endl;
+        } else {
+            std::cout << "\n[1/11] Preprocessing image with splitting: " << image_path << std::endl;
+            multi_image_data = nanovlm::preprocess_image_with_splitting(
+                image_path,
+                config_.max_img_size,
+                config_.splitted_image_size,
+                config_.resize_to_max_side_len
+            );
+            if (multi_image_data.images.empty()) {
+                throw std::runtime_error("Failed to preprocess image");
+            }
+            std::cout << "  Number of images: " << multi_image_data.images.size() << std::endl;
+            std::cout << "  Grid: " << multi_image_data.grid_h << " x " << multi_image_data.grid_w << std::endl;
+        }
 
         // 2. Run vision encoder on all images and collect embeddings
         std::cout << "\n[2/11] Running vision encoder on all images..." << std::endl;
         std::vector<std::vector<float>> all_image_embeddings;
 
-        for (size_t img_idx = 0; img_idx < multi_image_data.num_images; img_idx++) {
-            ImageData& img_data = multi_image_data.images[img_idx];
+        for (size_t img_idx = 0; img_idx < multi_image_data.images.size(); img_idx++) {
+            auto& img = multi_image_data.images[img_idx];
 
-            // Create tensor from image data
-            std::vector<int32_t> image_shape = {1, (int32_t)img_data.channels,
-                                                (int32_t)img_data.height, (int32_t)img_data.width};
-            auto image_tensor = from_blob(img_data.data, image_shape, ScalarType::Float);
+            // Debug: print first image's pixel values
+            if (img_idx == 0) {
+                std::cout << "  DEBUG - First image pixel values [0, 0, 0:10]: ";
+                for (int j = 0; j < 10; j++) {
+                    std::cout << img.data[j] << " ";
+                }
+                std::cout << std::endl;
+            }
+
+            // Create tensor from image data (C++ preprocessing uses vector, need mutable pointer)
+            std::vector<int32_t> image_shape = {1, (int32_t)img.channels,
+                                                (int32_t)img.height, (int32_t)img.width};
+            auto image_tensor = from_blob(img.data.data(), image_shape, ScalarType::Float);
 
             // Run vision encoder
             std::vector<EValue> vision_inputs = {image_tensor};
             auto vision_result = vision_encoder_->forward(vision_inputs);
             if (!vision_result.ok()) {
-                nanovlm_free_multi_image_data(multi_image_data);
                 throw std::runtime_error("Vision encoder forward failed");
             }
             auto& vision_features = vision_result.get()[0];
@@ -192,7 +400,6 @@ public:
             std::vector<EValue> proj_inputs = {vision_features};
             auto proj_result = modality_projector_->forward(proj_inputs);
             if (!proj_result.ok()) {
-                nanovlm_free_multi_image_data(multi_image_data);
                 throw std::runtime_error("Modality projector forward failed");
             }
 
@@ -204,13 +411,23 @@ public:
             std::vector<float> embeddings(emb_size);
             const float* emb_ptr = img_emb_tensor.const_data_ptr<float>();
             std::memcpy(embeddings.data(), emb_ptr, emb_size * sizeof(float));
+
+            // Debug: print first image's projection output
+            if (img_idx == 0) {
+                std::cout << "  DEBUG - First image projection output (first 10 values): ";
+                for (int j = 0; j < 10; j++) {
+                    std::cout << embeddings[j] << " ";
+                }
+                std::cout << std::endl;
+            }
+
             all_image_embeddings.push_back(embeddings);
         }
-        std::cout << "  ✓ Processed " << multi_image_data.num_images << " images" << std::endl;
+        std::cout << "  ✓ Processed " << multi_image_data.images.size() << " images" << std::endl;
 
         // 3. Concatenate all image embeddings
         std::cout << "\n[3/11] Concatenating image embeddings..." << std::endl;
-        size_t total_image_tokens = multi_image_data.num_images * config_.mp_image_token_length;
+        size_t total_image_tokens = multi_image_data.images.size() * config_.mp_image_token_length;
         std::vector<float> combined_image_embeddings(total_image_tokens * config_.lm_hidden_dim);
 
         for (size_t i = 0; i < all_image_embeddings.size(); i++) {
@@ -219,7 +436,7 @@ public:
                        all_image_embeddings[i].data(),
                        all_image_embeddings[i].size() * sizeof(float));
         }
-        std::cout << "  ✓ Combined embeddings shape: [" << multi_image_data.num_images << ", "
+        std::cout << "  ✓ Combined embeddings shape: [" << multi_image_data.images.size() << ", "
                   << config_.mp_image_token_length << ", " << config_.lm_hidden_dim << "]" << std::endl;
         std::cout << "  Total image tokens: " << total_image_tokens << std::endl;
 
@@ -243,7 +460,6 @@ public:
         // Tokenize the formatted prompt (grid tokens + image tokens already in the text)
         TokenizationResult tok_result = nanovlm_tokenize(tokenizer_, formatted_prompt.c_str(), 0);
         if (!tok_result.token_ids) {
-            nanovlm_free_multi_image_data(multi_image_data);
             throw std::runtime_error("Tokenization failed");
         }
         std::cout << "  Total tokens: " << tok_result.num_tokens << std::endl;
@@ -266,7 +482,6 @@ public:
         auto token_emb_result = token_embedding_->forward(token_inputs);
         if (!token_emb_result.ok()) {
             nanovlm_free_tokenization_result(tok_result);
-            nanovlm_free_multi_image_data(multi_image_data);
             throw std::runtime_error("Token embedding forward failed");
         }
         const auto& text_embeddings_eval = token_emb_result.get()[0];
@@ -289,30 +504,55 @@ public:
         // Copy all text embeddings first
         std::memcpy(combined_embeddings.data(), text_emb_ptr, total_tokens * hidden_dim * sizeof(float));
 
-        // Debug: check a few values before replacement
-        if (tok_result.num_image_tokens > 0) {
-            std::cout << "  Before replacement - position " << tok_result.image_token_positions[0]
-                      << " first 5 values: ";
-            size_t first_img_pos = tok_result.image_token_positions[0];
-            for (int j = 0; j < 5; j++) {
-                std::cout << combined_embeddings[first_img_pos * hidden_dim + j] << " ";
-            }
-            std::cout << std::endl;
-        }
-
         // Replace image token positions with image embeddings
-        for (size_t i = 0; i < tok_result.num_image_tokens; i++) {
-            size_t pos = tok_result.image_token_positions[i];
-            size_t src_offset = i * hidden_dim;
-            size_t dst_offset = pos * hidden_dim;
-            std::memcpy(combined_embeddings.data() + dst_offset,
-                       combined_image_embeddings.data() + src_offset,
-                       hidden_dim * sizeof(float));
+        // IMPORTANT: Tokenizer only tracks <|image|> tokens (49152), NOT <|global_image|> (49153)
+        // So we manually iterate through ALL tokens and replace BOTH types
+        const int64_t IMAGE_TOKEN_ID = 49152;
+        const int64_t GLOBAL_IMAGE_TOKEN_ID = 49153;
+
+        std::cout << "  DEBUG - Manually scanning for image tokens to replace..." << std::endl;
+        std::cout << "  DEBUG - image_token_id: " << IMAGE_TOKEN_ID
+                  << ", global_image_token_id: " << GLOBAL_IMAGE_TOKEN_ID << std::endl;
+        std::cout << "  DEBUG - Token at position 3: " << (total_tokens > 3 ? tok_result.token_ids[3] : -1) << std::endl;
+        std::cout << "  DEBUG - Token at position 4: " << (total_tokens > 4 ? tok_result.token_ids[4] : -1) << std::endl;
+
+        size_t image_emb_idx = 0;
+        size_t num_replacements = 0;
+        std::vector<size_t> replaced_positions;
+
+        for (size_t pos = 0; pos < total_tokens; pos++) {
+            int64_t token_id = tok_result.token_ids[pos];
+
+            // Check if this token is either <|image|> or <|global_image|>
+            if (token_id == IMAGE_TOKEN_ID || token_id == GLOBAL_IMAGE_TOKEN_ID) {
+                // Replace with image embedding if we have one available
+                if (image_emb_idx < total_image_tokens) {
+                    size_t src_offset = image_emb_idx * hidden_dim;
+                    size_t dst_offset = pos * hidden_dim;
+                    std::memcpy(combined_embeddings.data() + dst_offset,
+                               combined_image_embeddings.data() + src_offset,
+                               hidden_dim * sizeof(float));
+
+                    if (replaced_positions.size() < 20) {
+                        replaced_positions.push_back(pos);
+                    }
+                    image_emb_idx++;
+                    num_replacements++;
+                }
+            }
         }
 
-        // Debug: check the same position after replacement
-        if (tok_result.num_image_tokens > 0) {
-            size_t first_img_pos = tok_result.image_token_positions[0];
+        std::cout << "  DEBUG - Total positions replaced: " << num_replacements << std::endl;
+        std::cout << "  DEBUG - Replaced positions (first 20): [";
+        for (size_t i = 0; i < replaced_positions.size(); i++) {
+            std::cout << replaced_positions[i];
+            if (i < replaced_positions.size() - 1) std::cout << ", ";
+        }
+        std::cout << "]" << std::endl;
+
+        // Debug: check first replaced position
+        if (!replaced_positions.empty()) {
+            size_t first_img_pos = replaced_positions[0];
             std::cout << "  After replacement - position " << first_img_pos
                       << " first 5 values: ";
             for (int j = 0; j < 5; j++) {
@@ -328,7 +568,63 @@ public:
             std::cout << std::endl;
         }
 
-        std::cout << "  ✓ Replaced " << tok_result.num_image_tokens << " image tokens" << std::endl;
+        std::cout << "  ✓ Replaced " << num_replacements << " image tokens (expected " << total_image_tokens << ")" << std::endl;
+
+        // Debug: Print combined embeddings statistics
+        std::cout << "  DEBUG - Combined embeddings first 10 values: ";
+        for (int i = 0; i < 10; i++) {
+            std::cout << combined_embeddings[i] << " ";
+        }
+        std::cout << std::endl;
+
+        std::cout << "  DEBUG - Combined embeddings last 10 values: ";
+        size_t last_token_offset = (total_tokens - 1) * hidden_dim;
+        for (int i = 0; i < 10; i++) {
+            std::cout << combined_embeddings[last_token_offset + i] << " ";
+        }
+        std::cout << std::endl;
+
+        // Calculate mean and std
+        double sum = 0.0, sum_sq = 0.0;
+        size_t total_values = total_tokens * hidden_dim;
+        for (size_t i = 0; i < total_values; i++) {
+            sum += combined_embeddings[i];
+            sum_sq += combined_embeddings[i] * combined_embeddings[i];
+        }
+        double mean = sum / total_values;
+        double variance = (sum_sq / total_values) - (mean * mean);
+        double std_dev = std::sqrt(variance);
+        std::cout << "  DEBUG - Combined embeddings mean: " << mean << ", std: " << std_dev << std::endl;
+
+        // Debug: Save combined embeddings to .npy for comparison
+        if (!preprocessed_images_prefix.empty()) {
+            // Write NPY header
+            std::ofstream npy_file("cpp_combined_embeddings.npy", std::ios::binary);
+
+            // Magic string
+            npy_file.write("\x93NUMPY", 6);
+            // Version
+            uint8_t major = 1, minor = 0;
+            npy_file.write((char*)&major, 1);
+            npy_file.write((char*)&minor, 1);
+
+            // Header
+            std::string header = "{'descr': '<f4', 'fortran_order': False, 'shape': (1, " +
+                                std::to_string(total_tokens) + ", " + std::to_string(hidden_dim) + "), }";
+            // Pad to 16-byte boundary
+            while ((10 + header.size()) % 16 != 15) header += " ";
+            header += "\n";
+
+            uint16_t header_len = header.size();
+            npy_file.write((char*)&header_len, 2);
+            npy_file.write(header.c_str(), header_len);
+
+            // Data
+            npy_file.write((char*)combined_embeddings.data(), total_tokens * hidden_dim * sizeof(float));
+            npy_file.close();
+
+            std::cout << "  DEBUG - Saved C++ combined embeddings to cpp_combined_embeddings.npy" << std::endl;
+        }
 
         // Create tensor for combined embeddings
         std::vector<int32_t> combined_shape = {1, (int32_t)total_tokens, (int32_t)hidden_dim};
@@ -339,6 +635,11 @@ public:
         std::vector<int32_t> mask_shape = {1, (int32_t)total_tokens};
         auto attention_mask = from_blob(mask_data.data(), mask_shape, ScalarType::Long);
 
+        // Debug: Print attention mask info
+        size_t mask_sum = 0;
+        for (size_t i = 0; i < total_tokens; i++) mask_sum += mask_data[i];
+        std::cout << "  DEBUG - Attention mask shape: [1, " << total_tokens << "], sum: " << mask_sum << std::endl;
+
         // Create position IDs
         std::vector<int64_t> pos_data(total_tokens);
         for (size_t i = 0; i < total_tokens; i++) {
@@ -346,13 +647,25 @@ public:
         }
         auto position_ids = from_blob(pos_data.data(), mask_shape, ScalarType::Long);
 
+        // Debug: Print position IDs info
+        std::cout << "  DEBUG - Position IDs shape: [1, " << total_tokens << "]" << std::endl;
+        std::cout << "  DEBUG - Position IDs first 10: ";
+        for (int i = 0; i < 10 && i < total_tokens; i++) {
+            std::cout << pos_data[i] << " ";
+        }
+        std::cout << std::endl;
+        std::cout << "  DEBUG - Position IDs last 10: ";
+        for (int i = std::max(0, (int)total_tokens - 10); i < total_tokens; i++) {
+            std::cout << pos_data[i] << " ";
+        }
+        std::cout << std::endl;
+
         // 7. Run prefill
         std::cout << "\n[7/11] Running prefill decoder..." << std::endl;
         std::vector<EValue> prefill_inputs = {combined_tensor, attention_mask, position_ids};
         auto prefill_result = prefill_decoder_->forward(prefill_inputs);
         if (!prefill_result.ok()) {
             nanovlm_free_tokenization_result(tok_result);
-            nanovlm_free_multi_image_data(multi_image_data);
             throw std::runtime_error("Prefill decoder forward failed");
         }
 
@@ -373,9 +686,38 @@ public:
         // 8. Extract last token hidden state and get first prediction
         std::cout << "\n[8/11] Getting first token prediction..." << std::endl;
         auto last_hidden = extract_token_hidden_state(prefill_hidden, total_tokens - 1);
+
+        // Debug: print last hidden state
+        std::cout << "  DEBUG - Last hidden state first 10 values: ";
+        for (int i = 0; i < 10 && i < last_hidden.size(); i++) {
+            std::cout << last_hidden[i] << " ";
+        }
+        std::cout << std::endl;
+
         auto logits = get_logits(last_hidden);
-        int64_t next_token = sample_token(logits);
-        std::cout << "  ✓ First predicted token: " << next_token << std::endl;
+
+        // Debug: print logits
+        std::cout << "  DEBUG - Logits first 10 values: ";
+        for (int i = 0; i < 10 && i < logits.size(); i++) {
+            std::cout << logits[i] << " ";
+        }
+        std::cout << std::endl;
+
+        // Debug: print logits stats
+        float max_logit = *std::max_element(logits.begin(), logits.end());
+        float min_logit = *std::min_element(logits.begin(), logits.end());
+        std::cout << "  DEBUG - Logits max: " << max_logit << ", min: " << min_logit << std::endl;
+
+        int64_t next_token;
+
+        if (forced_tokens != nullptr && forced_tokens->size() > 0) {
+            next_token = (*forced_tokens)[0];
+            std::cout << "  ✓ Using forced first token: " << next_token << std::endl;
+        } else {
+            next_token = sample_token(logits);
+            std::cout << "  ✓ First predicted token (from argmax): " << next_token << std::endl;
+            std::cout << "  DEBUG - Logit value at predicted token: " << logits[next_token] << std::endl;
+        }
 
         // Start generation
         std::vector<int64_t> generated_tokens;
@@ -441,7 +783,16 @@ public:
             // Get logits and sample
             auto hidden_vec = extract_token_hidden_state(decode_hidden, 0);  // Only 1 token in decode output
             logits = get_logits(hidden_vec);
-            next_token = sample_token(logits);
+
+            // Use forced token if available, otherwise sample
+            if (forced_tokens != nullptr && step < forced_tokens->size()) {
+                next_token = (*forced_tokens)[step];
+                if (step < 3) {  // Only print debug for first few steps
+                    std::cout << " [forced:" << next_token << "]";
+                }
+            } else {
+                next_token = sample_token(logits);
+            }
 
             generated_tokens.push_back(next_token);
             current_seq_len++;
@@ -467,16 +818,14 @@ public:
         char* decoded_text = nanovlm_decode(tokenizer_, generated_tokens.data(), generated_tokens.size());
         if (!decoded_text) {
             nanovlm_free_tokenization_result(tok_result);
-            nanovlm_free_multi_image_data(multi_image_data);
             throw std::runtime_error("Failed to decode tokens");
         }
 
         std::string result(decoded_text);
         nanovlm_free_string(decoded_text);
 
-        // Cleanup
+        // Cleanup tokenization result (image data cleaned up automatically via RAII)
         nanovlm_free_tokenization_result(tok_result);
-        nanovlm_free_multi_image_data(multi_image_data);
 
         return result;
     }
@@ -484,7 +833,9 @@ public:
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::cerr << "Usage: " << argv[0] << " <model_dir> <image_path> <prompt> [max_tokens]" << std::endl;
+        std::cerr << "Usage: " << argv[0] << " <model_dir> <image_path> <prompt> [max_tokens] [forced_tokens_npy] [preprocessed_images_prefix]" << std::endl;
+        std::cerr << "  forced_tokens_npy: Optional .npy file with tokens to use instead of sampling" << std::endl;
+        std::cerr << "  preprocessed_images_prefix: Optional prefix for preprocessed image .npy files (e.g., 'python_preprocessed_image_')" << std::endl;
         return 1;
     }
 
@@ -492,6 +843,8 @@ int main(int argc, char** argv) {
     std::string image_path = argv[2];
     std::string prompt = argv[3];
     size_t max_tokens = (argc > 4) ? std::stoull(argv[4]) : 50;
+    std::string forced_tokens_path = (argc > 5) ? argv[5] : "";
+    std::string preprocessed_images_prefix = (argc > 6) ? argv[6] : "";
 
     try {
         std::cout << "nanoVLM ExecuTorch C++ Inference" << std::endl;
@@ -503,9 +856,25 @@ int main(int argc, char** argv) {
         // Determine tokenizer path
         std::string tokenizer_path = "/tmp/tokenizer/tokenizer.json";
 
+        // Load forced tokens if provided
+        std::vector<int64_t> forced_tokens;
+        const std::vector<int64_t>* forced_tokens_ptr = nullptr;
+
+        if (!forced_tokens_path.empty()) {
+            std::cout << "\nLoading forced tokens from " << forced_tokens_path << "..." << std::endl;
+            forced_tokens = load_int64_npy(forced_tokens_path);
+            std::cout << "  Loaded " << forced_tokens.size() << " forced tokens" << std::endl;
+            std::cout << "  First 10 tokens: ";
+            for (size_t i = 0; i < std::min(size_t(10), forced_tokens.size()); i++) {
+                std::cout << forced_tokens[i] << " ";
+            }
+            std::cout << std::endl;
+            forced_tokens_ptr = &forced_tokens;
+        }
+
         NanoVLMInference inference(model_dir, tokenizer_path, config);
 
-        std::string result = inference.run_inference(image_path, prompt, max_tokens);
+        std::string result = inference.run_inference(image_path, prompt, max_tokens, forced_tokens_ptr, preprocessed_images_prefix);
 
         std::cout << "\n" << std::string(70, '=') << std::endl;
         std::cout << "Generated text:" << std::endl;
