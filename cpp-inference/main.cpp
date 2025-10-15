@@ -16,6 +16,8 @@
 
 using namespace torch::executor;
 using executorch::extension::from_blob;
+using executorch::extension::TensorPtr;
+using executorch::extension::clone_tensor_ptr;
 using executorch::runtime::EValue;
 
 // Load float32 .npy file
@@ -676,13 +678,15 @@ public:
         const auto& prefill_hidden = prefill_outputs[0];
 
         // KV cache: outputs 1 through 2*n_blocks (key0, value0, key1, value1, ...)
-        // TODO: Fix KV cache reference invalidation issue (see DECODE_LOOP_INVESTIGATION.md)
-        std::vector<EValue> kv_cache;
+        // Use clone_tensor_ptr() to create deep copies with owned data (fixes reference invalidation bug!)
+        std::vector<TensorPtr> kv_cache_storage;
+        kv_cache_storage.reserve(prefill_outputs.size() - 1);
         for (size_t i = 1; i < prefill_outputs.size(); i++) {
-            kv_cache.push_back(prefill_outputs[i]);
+            const auto& tensor = prefill_outputs[i].toTensor();
+            kv_cache_storage.push_back(clone_tensor_ptr(tensor));
         }
 
-        std::cout << "  KV cache size: " << kv_cache.size() << " tensors (" << config_.lm_n_blocks << " blocks)" << std::endl;
+        std::cout << "  KV cache size: " << kv_cache_storage.size() << " tensors (" << config_.lm_n_blocks << " blocks)" << std::endl;
 
         // 8. Extract last token hidden state and get first prediction
         std::cout << "\n[8/11] Getting first token prediction..." << std::endl;
@@ -735,27 +739,6 @@ public:
         const int64_t eos_token_id = 2;
 
         for (size_t step = 1; step < max_new_tokens; step++) {
-            // Debug first few iterations
-            bool debug_this_step = (step <= 3);
-
-            if (debug_this_step) {
-                std::cout << "\n  DEBUG - Decode step " << step << ":" << std::endl;
-                std::cout << "    current_seq_len: " << current_seq_len << std::endl;
-                std::cout << "    next_token to embed: " << next_token << std::endl;
-                std::cout << "    KV cache size: " << kv_cache.size() << " tensors" << std::endl;
-
-                // Check first KV cache tensor shape
-                if (!kv_cache.empty()) {
-                    const auto& first_kv = kv_cache[0].toTensor();
-                    auto kv_sizes = first_kv.sizes();
-                    std::cout << "    First KV tensor shape: [";
-                    for (int i = 0; i < kv_sizes.size(); i++) {
-                        std::cout << kv_sizes[i];
-                        if (i < kv_sizes.size() - 1) std::cout << ", ";
-                    }
-                    std::cout << "]" << std::endl;
-                }
-            }
 
             // Get embedding for new token
             std::vector<int64_t> token_id_vec = {next_token};
@@ -771,14 +754,6 @@ public:
 
             const auto& token_emb = emb_result.get()[0];
 
-            if (debug_this_step) {
-                const auto& emb_tensor = token_emb.toTensor();
-                const float* emb_ptr = emb_tensor.const_data_ptr<float>();
-                std::cout << "    Token embedding (first 5): ";
-                for (int i = 0; i < 5; i++) std::cout << emb_ptr[i] << " ";
-                std::cout << std::endl;
-            }
-
             // Create attention mask for decode (length = current_seq_len + 1)
             std::vector<int64_t> decode_mask(current_seq_len + 1, 1);
             std::vector<int32_t> decode_mask_shape = {1, (int32_t)(current_seq_len + 1)};
@@ -789,16 +764,12 @@ public:
             std::vector<int32_t> decode_pos_shape = {1, 1};
             auto decode_position_ids = from_blob(decode_pos.data(), decode_pos_shape, ScalarType::Long);
 
-            if (debug_this_step) {
-                std::cout << "    attention_mask shape: [" << decode_mask_shape[0] << ", " << decode_mask_shape[1] << "]" << std::endl;
-                std::cout << "    position_ids: [[" << decode_pos[0] << "]]" << std::endl;
-            }
-
-            // Run decode with KV cache
+            // Create decode inputs with KV cache
+            // Convert TensorPtr to EValue (dereference the shared_ptr to get Tensor&)
             std::vector<EValue> decode_inputs = {token_emb, decode_attention_mask, decode_position_ids};
-            // Append KV cache tensors
-            for (auto& kv : kv_cache) {
-                decode_inputs.push_back(kv);
+            // Append KV cache tensors (dereferencing TensorPtr to get Tensor reference)
+            for (const auto& kv_ptr : kv_cache_storage) {
+                decode_inputs.emplace_back(*kv_ptr);  // Dereference to get Tensor, wrap in EValue
             }
 
             auto decode_result = decode_decoder_->forward(decode_inputs);
@@ -810,52 +781,21 @@ public:
             auto& decode_outputs = decode_result.get();
             const auto& decode_hidden = decode_outputs[0];
 
-            if (debug_this_step) {
-                std::cout << "    decode_outputs size: " << decode_outputs.size() << std::endl;
-                const auto& hidden_tensor = decode_hidden.toTensor();
-                auto hidden_sizes = hidden_tensor.sizes();
-                std::cout << "    hidden_states shape: [";
-                for (int i = 0; i < hidden_sizes.size(); i++) {
-                    std::cout << hidden_sizes[i];
-                    if (i < hidden_sizes.size() - 1) std::cout << ", ";
-                }
-                std::cout << "]" << std::endl;
-            }
-
-            // Update KV cache
-            // TODO: This has a bug - EValue references may become invalid! (see DECODE_LOOP_INVESTIGATION.md)
-            kv_cache.clear();
+            // Update KV cache - clone new tensors to avoid reference invalidation
+            kv_cache_storage.clear();
+            kv_cache_storage.reserve(decode_outputs.size() - 1);
             for (size_t i = 1; i < decode_outputs.size(); i++) {
-                kv_cache.push_back(decode_outputs[i]);
-            }
-
-            if (debug_this_step) {
-                std::cout << "    Updated KV cache size: " << kv_cache.size() << " tensors" << std::endl;
+                const auto& tensor = decode_outputs[i].toTensor();
+                kv_cache_storage.push_back(clone_tensor_ptr(tensor));
             }
 
             // Get logits and sample
             auto hidden_vec = extract_token_hidden_state(decode_hidden, 0);  // Only 1 token in decode output
             logits = get_logits(hidden_vec);
 
-            if (debug_this_step) {
-                std::cout << "    Hidden vec (first 5): ";
-                for (int i = 0; i < 5; i++) std::cout << hidden_vec[i] << " ";
-                std::cout << std::endl;
-                std::cout << "    Logits (first 5): ";
-                for (int i = 0; i < 5; i++) std::cout << logits[i] << " ";
-                std::cout << std::endl;
-                float max_logit = *std::max_element(logits.begin(), logits.end());
-                auto max_it = std::max_element(logits.begin(), logits.end());
-                int predicted_token = std::distance(logits.begin(), max_it);
-                std::cout << "    Max logit: " << max_logit << " at token " << predicted_token << std::endl;
-            }
-
             // Use forced token if available, otherwise sample
             if (forced_tokens != nullptr && step < forced_tokens->size()) {
                 next_token = (*forced_tokens)[step];
-                if (debug_this_step) {
-                    std::cout << " [forced:" << next_token << "]";
-                }
             } else {
                 next_token = sample_token(logits);
             }
