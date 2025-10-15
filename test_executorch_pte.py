@@ -368,6 +368,13 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
 
     # 7. Decode phase
     for step in range(max_new_tokens - 1):
+        debug_this_step = (step < 3)  # Debug first 3 steps
+
+        if debug_this_step:
+            print(f"\n  Python DEBUG - Decode step {step+1}:")
+            print(f"    seq_len: {seq_len}, step: {step}")
+            print(f"    next_token to embed: {next_token_id.item()}")
+
         # Get embedding for next token
         if models['token_embedding'] is not None:
             next_embedding_output = models['token_embedding'].forward([next_token_id])
@@ -386,6 +393,11 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
         current_seq_len = current_pos + 1
         decode_attention_mask = torch.ones(1, current_seq_len, dtype=torch.long)
         decode_position_ids = torch.tensor([[current_pos]], dtype=torch.long)
+
+        if debug_this_step:
+            print(f"    current_pos: {current_pos}, current_seq_len: {current_seq_len}")
+            print(f"    attention_mask shape: {decode_attention_mask.shape}")
+            print(f"    position_ids: {decode_position_ids.tolist()}")
 
         # Flatten KV cache for decode input
         kv_cache_input = []
@@ -428,6 +440,12 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
                     'value': kv_cache_flat[value_idx]
                 })
 
+        if debug_this_step:
+            print(f"    hidden_states shape: {hidden_states.shape}")
+            print(f"    Updated KV cache: {len(kv_cache)} blocks")
+            if len(kv_cache) > 0:
+                print(f"    First KV key shape: {kv_cache[0]['key'].shape}")
+
         # Get next token
         last_hidden = hidden_states[:, -1:, :]
 
@@ -442,6 +460,11 @@ def test_pte_inference(models, image_path, prompt="Describe this image in detail
         else:
             print("\n❌ No LM head model or weights available")
             break
+
+        if debug_this_step:
+            print(f"    Hidden vec (first 5): {last_hidden[0, 0, :5].tolist()}")
+            print(f"    Logits (first 5): {logits[0, 0, :5].tolist()}")
+            print(f"    Max logit: {logits.max().item():.4f} at token {torch.argmax(logits).item()}")
 
         next_token_id = torch.argmax(logits, dim=-1)
         token_id = next_token_id.item()

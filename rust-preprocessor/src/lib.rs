@@ -3,6 +3,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_float};
 use std::ptr;
 use tokenizers::Tokenizer;
+use fast_image_resize::images::Image;
 
 /// Opaque handle to a tokenizer
 pub struct TokenizerHandle {
@@ -73,21 +74,22 @@ pub unsafe extern "C" fn nanovlm_load_tokenizer(
     // Add the image token as a special token (like Python's extra_special_tokens)
     use tokenizers::AddedToken;
 
-    // Add grid position tokens (same as Python VLMConfig.vlm_extra_tokens)
+    // Add tokens in same order as Python to get consistent token IDs
+    // Python's vlm_extra_tokens dict has keys: image_token, global_image_token, r1c1, r1c2, ...
     let mut special_tokens = vec![
+        // First: main image token
+        AddedToken::from(img_token.clone(), true),
+        // Second: global image token
         AddedToken::from("<|global_image|>".to_string(), true),
     ];
 
-    // Add all row/col tokens (8x8 grid max)
+    // Third: all row/col tokens (8x8 grid max)
     for row in 1..=8 {
         for col in 1..=8 {
             let token = format!("<row_{}_col_{}>", row, col);
             special_tokens.push(AddedToken::from(token, true));
         }
     }
-
-    // Add the main image token
-    special_tokens.push(AddedToken::from(img_token.clone(), true));
 
     tokenizer.add_special_tokens(&special_tokens);
 
@@ -169,7 +171,9 @@ pub unsafe extern "C" fn nanovlm_tokenize(
 
     let token_ids = encoding.get_ids();
 
-    // Find image token positions
+    // Find positions for ONLY <|image|> tokens
+    // Special tokens like <|global_image|> and <row_X_col_Y> are context tokens
+    // that should NOT be replaced with embeddings - they tell the model which patch to expect
     let mut image_positions = Vec::new();
     for (idx, &token_id) in token_ids.iter().enumerate() {
         if token_id == tokenizer_handle.image_token_id {
@@ -378,7 +382,7 @@ pub unsafe extern "C" fn nanovlm_preprocess_image_with_splitting(
     // 2. Split into patches
     let grid_h = new_h / patch_size;
     let grid_w = new_w / patch_size;
-    let num_patches = grid_h * grid_w;
+    let _num_patches = grid_h * grid_w;
 
     // 3. Create global view + patches (unless only 1 patch)
     let mut image_list = Vec::new();
@@ -388,13 +392,9 @@ pub unsafe extern "C" fn nanovlm_preprocess_image_with_splitting(
         let patch = process_image_to_chw(&resized, patch_size, patch_size);
         image_list.push(patch);
     } else {
-        // Multiple patches - add global view first
-        let global = resized.resize_exact(
-            patch_size as u32,
-            patch_size as u32,
-            image::imageops::FilterType::CatmullRom,
-        );
-        let global_data = process_image_to_chw(&global, patch_size, patch_size);
+        // Multiple patches - add global view first using BICUBIC interpolation
+        // This matches Python's torchvision.transforms.functional.resize with BICUBIC
+        let global_data = resize_bicubic(&resized, patch_size, patch_size);
         image_list.push(global_data);
 
         // Add all patches
@@ -412,7 +412,7 @@ pub unsafe extern "C" fn nanovlm_preprocess_image_with_splitting(
 
     // Convert to C-compatible format
     let num_images = image_list.len();
-    let mut images_vec: Vec<ImageData> = image_list.into_iter().map(|(data, w, h, c)| {
+    let images_vec: Vec<ImageData> = image_list.into_iter().map(|(data, w, h, c)| {
         ImageData {
             data,
             width: w,
@@ -478,6 +478,59 @@ fn compute_dynamic_resize(h: usize, w: usize, max_side_len: usize, patch_size: u
     } else {
         (target_long, target_short)
     }
+}
+
+// Helper function: resize image using bicubic interpolation (matches Python's BICUBIC)
+fn resize_bicubic(img: &image::DynamicImage, target_w: usize, target_h: usize) -> (*mut c_float, usize, usize, usize) {
+    use fast_image_resize as fr;
+
+    let rgb = img.to_rgb8();
+    let (src_w, src_h) = rgb.dimensions();
+
+    // Create source image for fast_image_resize
+    let src_image = Image::from_vec_u8(
+        src_w,
+        src_h,
+        rgb.into_raw(),
+        fr::PixelType::U8x3,
+    ).unwrap();
+
+    // Create destination image
+    let mut dst_image = Image::new(
+        target_w as u32,
+        target_h as u32,
+        fr::PixelType::U8x3,
+    );
+
+    // Resize with bicubic (CatmullRom) - v5.1.4 API
+    let mut resizer = fr::Resizer::new();
+    resizer.resize(
+        &src_image,
+        &mut dst_image,
+        &fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::CatmullRom))
+    ).unwrap();
+
+    // Convert to CHW format and normalize to [0, 1]
+    let channels = 3;
+    let total_size = channels * target_h * target_w;
+    let mut chw_data = vec![0.0f32; total_size];
+    let dst_buffer = dst_image.buffer();
+
+    for c in 0..channels {
+        for y in 0..target_h {
+            for x in 0..target_w {
+                let src_idx = (y * target_w + x) * 3 + c;
+                let dst_idx = c * target_h * target_w + y * target_w + x;
+                chw_data[dst_idx] = dst_buffer[src_idx] as f32 / 255.0;
+            }
+        }
+    }
+
+    let mut data_boxed = chw_data.into_boxed_slice();
+    let data_ptr = data_boxed.as_mut_ptr();
+    std::mem::forget(data_boxed);
+
+    (data_ptr, target_w, target_h, channels)
 }
 
 // Helper function: process image to CHW format
