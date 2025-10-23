@@ -23,6 +23,7 @@ uv.lock
 .DS_Store
 
 checkpoints/
+checkpoints_*/
 notebooks/
 results/
 eval_results*/
@@ -30,3 +31,24 @@ eval_results*/
 /shards/*
 *.png
 plots*/
+
+# Export artifacts - working directories only
+gguf_*/
+executorch_models*/
+onnx_export/
+debug_numpys/
+
+# Compiled binaries and build artifacts
+*.o
+*.a
+*.so
+*.exe
+*.dll
+*.dylib
+target/
+build/
+cmake-build-*/
+*.out
+
+# Log files
+*.log
